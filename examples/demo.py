@@ -1,6 +1,7 @@
 """Synthetic example only. Create inputs locally, build and verify; no prebuilt results."""
 
 from pathlib import Path
+from copy import deepcopy
 from tempfile import mkdtemp
 from hashlib import sha256
 import json
@@ -16,27 +17,97 @@ def put(p, value):
     p.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def run(base, extra=(), expected=0):
+def run(base, extra=(), expected=0, root=ROOT, output="output"):
     p = subprocess.run(
         [
             sys.executable,
             "-B",
-            str(ROOT / "scripts/build.py"),
+            str(root / "scripts/build.py"),
             "--input",
             str(base / "input"),
             "--work",
             str(base / "work"),
             "--out",
-            str(base / "output"),
+            str(base / output),
             *extra,
-        ]
+        ],
+        check=False,
     )
-    if p.returncode != expected:
+    if p.returncode not in ((0, 2) if expected is None else (expected,)):
         raise RuntimeError(f"Unexpected exit code {p.returncode} (expected {expected}). Inspect {base}")
 
 
 def load(path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def compare(base, other, original):
+    """Local ablation, never use a formal case. Only run a trusted checkout."""
+    assert (other / "scripts/build.py").is_file() and other != ROOT
+    casefile = base / "input/case.json"
+    jobfile = base / "input/artifacts/slide-workorder.json"
+    planfile = base / "work/plan.json"
+    orig_case, orig_job = load(casefile), load(jobfile)
+    rows = []
+    try:
+        for condition in ["clean", "swap", "unit", "metadata", "order", "schema", "retention"]:
+            plan, case, job = deepcopy(original), deepcopy(orig_case), deepcopy(orig_job)
+            p = plan["slides"][0]
+            chart = p["blocks"][0]["chart"]
+            if condition == "swap":
+                chart[1][1], chart[2][1] = chart[2][1], chart[1][1]
+            if condition == "unit":
+                chart[0][1] = "Residual (V)"
+            if condition == "metadata":
+                p["refs"].append("artifacts/slide-workorder.json::#/duration_seconds")
+                p["notes"] += " The sample contained 60 instruments."
+            if condition == "order":
+                del job["total_slides"]
+                job["constraints"] = {"total_slides": 3}
+            if condition == "retention":
+                p["blocks"][0]["caption"] = "Instrument minus reference, one reading per condition."
+            if condition == "schema":
+                case["output_contract"] = {
+                    "required": orig_case["output_contract"],
+                    "properties": {"content_map": {"type": "object"}},
+                }
+            put(casefile, case)
+            put(jobfile, job)
+            put(planfile, plan)
+            for tag, root in [("reference", other), ("candidate", ROOT)]:
+                out = f"{condition}-{tag}"
+                run(base, expected=None, root=root, output=out)
+                result = load(base / out / "result.json")
+                assert result["export_artifact"] and len(result["previews"]) == 2
+                rows.append(
+                    dict(
+                        test=condition,
+                        version=tag,
+                        status=result["status"],
+                        issues=result["exceptions"],
+                        inputs=load(base / out / "version.json")["input_sha256"],
+                        plan=load(base / out / "version.json")["plan_sha256"],
+                    )
+                )
+            assert all(rows[-1][k] == rows[-2][k] for k in ["inputs", "plan"])
+            print("Compared", condition, rows[-2]["status"], rows[-1]["status"], rows[-1]["issues"])
+            if condition == "clean":
+                assert rows[-1]["status"] == rows[-2]["status"] == "ok"
+            else:
+                reason = {
+                    "swap": "cell does not match",
+                    "unit": "source unit",
+                    "metadata": "unbound numbers",
+                    "order": "total_slides",
+                    "schema": "$.content_map",
+                    "retention": "Required original wording",
+                }[condition]
+                assert rows[-1]["status"] == "partial" and any(reason in i for i in rows[-1]["issues"])
+    finally:
+        put(casefile, orig_case)
+        put(jobfile, orig_job)
+        put(planfile, original)
+        put(base / "comparison.json", rows)
 
 
 def main():
@@ -77,6 +148,7 @@ def main():
         seconds=60,
         audience="Instrumentation team",
         required=[method, results, limits],
+        retain=[dict(id=results, quote="Table A", pages=[1], where="slide")],
         slides=[
             dict(
                 title="The residual changes sign under load",
@@ -94,6 +166,11 @@ def main():
                         ],
                         caption="Table A. Instrument minus reference, one reading per condition.",
                         refs=[results, method],
+                        cell_refs={
+                            "B2": dict(id=results, quote="At rest: -0.0123 mV"),
+                            "B3": dict(id=results, quote="Under load: 0.0600 mV"),
+                        },
+                        unit_ref=dict(id=method, quote="mV"),
                     )
                 ],
                 notes="Read the zero line first. The instrument reads below the reference at rest and above it under load.",
@@ -131,7 +208,6 @@ def main():
     original = sha256((out / "presentation.pptx").read_bytes()).hexdigest()
     if "--test" in sys.argv:
         # Controlled input mutations. Each test changes one dimension.
-        from copy import deepcopy
 
         for kind in ["count", "time", "precision", "missing-source", "bad-quote", "duplicate-slot"]:
             modified = deepcopy(plan)
@@ -174,6 +250,9 @@ def main():
         assert sha256((out / "presentation.pptx").read_bytes()).hexdigest() == original
         assert any((work / "history").glob("*/presentation.pdf"))
         print("All six mutations detected. Rebuilt PPTX byte-identical.")
+    if "--compare" in sys.argv:
+        other = Path(sys.argv[sys.argv.index("--compare") + 1]).resolve()
+        compare(base, other, plan)
     print("Synthetic demo only. Review", out, "PPTX SHA-256", original)
 
 

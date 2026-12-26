@@ -11,10 +11,12 @@ import time
 import traceback
 from tempfile import TemporaryDirectory
 from evidence import key as number_key
-from evidence import Evidence, listed, read, root_fields, write, tokens
+from evidence import Evidence, listed, read, write, tokens, retention
 from collections import Counter
 from inspect_case import index
-from package import Package, NS, digest, readxml, text_of
+from package import Package, NS, digest, readxml, text_of, notes_body
+from contract import constraints, contract_fields, get_mode, validate_contract
+from native_check import verify_objects
 from pages import build_pages
 from render import render
 
@@ -39,6 +41,7 @@ def compare(source, records, plan, issues):
     result = []
     for i, part in enumerate(source.slides if source else [], 1):
         original = text_of(readxml(source.data[part]))
+        before_notes = notes_body(source, part)
         destinations = [r for r in records if i in r["original_slides"]]
         if not destinations and not dropped.get(str(i)):
             issues.append(f"Original slide {i} has no destination or omission rationale")
@@ -50,6 +53,18 @@ def compare(source, records, plan, issues):
                 original_slide=i,
                 original_part=part,
                 before_sha256=digest(source.data[part]),
+                after_sha256=[r["part_sha256"] for r in destinations],
+                notes_diff=list(
+                    difflib.unified_diff(
+                        before_notes.splitlines(),
+                        "\n".join(r["actual_notes"] for r in destinations).splitlines(),
+                        fromfile="original notes",
+                        tofile="delivered notes",
+                        lineterm="",
+                    )
+                ),
+                actions=[r["action"] for r in destinations],
+                patches=[r["edits"] for r in destinations],
                 destination=[r["slide"] for r in destinations],
                 reason=[r["reason"] for r in destinations] or [dropped.get(str(i))],
                 diff=list(
@@ -75,7 +90,7 @@ def verify(path, template, records, issues):
         layout = final.linked(path, "slideLayout")
         master = final.linked(layout, "slideMaster") if layout else None
         note = final.linked(path, "notesSlide")
-        notes = text_of(readxml(final.data[note])) if note else ""
+        notes = notes_body(final, path)
         s = readxml(final.data[path])
         p = dict(
             page=rec["slide"],
@@ -84,7 +99,9 @@ def verify(path, template, records, issues):
             master=master,
             notes_part=note,
             matches=layout == rec["layout"] and master == rec["master"],
-            notes_present=bool(rec["notes"].strip()) and rec["notes"].strip() in notes,
+            notes_present=bool(notes) and rec["actual_notes"].strip() == notes,
+            notes_sha256=digest(final.data[note]) if note else None,
+            native_objects=verify_objects(final, path, rec, issues),
             native_text_runs=len(s.findall(".//a:r/a:t", NS)),
             native_charts=len(s.findall(".//c:chart", NS)),
             native_tables=len(s.findall(".//a:tbl", NS)),
@@ -93,8 +110,28 @@ def verify(path, template, records, issues):
         )
         if not p["matches"] or not p["notes_present"] or not p["native_text_runs"]:
             issues.append("Review slide structure or notes on p" + str(rec["slide"]))
+        if rec["notes_sha256"] != p["notes_sha256"]:
+            issues.append("Notes XML differs from compiled page " + str(rec["slide"]))
         if rec["action"] == "keep" and rec["part_sha256"] != digest(final.data[path]):
             issues.append("Slide XML changed on kept page " + str(rec["slide"]))
+        if layout:
+            slot_types = {
+                a.get("idx", "0"): a.get("type", "obj")
+                for a in readxml(final.data[layout]).findall(".//p:ph", NS)
+            }
+            common = {"ctrTitle": "title", "subTitle": "body"}
+            for ph in s.findall(".//p:ph", NS):
+                idx, typ = ph.get("idx", "0"), ph.get("type")
+                target_type = slot_types.get(idx)
+                if not target_type or (
+                    typ
+                    and target_type != "obj"
+                    and common.get(typ, typ) != common.get(target_type, target_type)
+                ):
+                    p["matches"] = False
+                    issues.append(
+                        f"p{rec['slide']}: placeholder {idx} ({typ}) incompatible with {layout} ({target_type}). Reflow or select matching slots."
+                    )
         checks.append(p)
     return dict(unchanged_template=not changed, template_part_sha256=template.frozen, pages=checks)
 
@@ -111,7 +148,7 @@ def run(args, stage):
     case_id = case["case_id"]
     if plan.get("case_id", case_id) != case_id:
         raise ValueError("Plan case_id differs from input")
-    mode = order.get("mode") or order.get("task_mode") or plan.get("mode", "")
+    mode = get_mode(order, plan)
     template = locate(files, plan.get("template"), "target-template.pptx")
     start = locate(files, plan.get("start"), "starting-deck.pptx", False)
     if not start and any(x in mode.lower() for x in ("edit", "adapt", "revise", "编辑", "改编")):
@@ -119,38 +156,13 @@ def run(args, stage):
     deck = Package(source / template)
     original = Package(source / start) if start else None
     evidence = Evidence(source, work, inventory)
-    issues, warnings = [], list(inventory["warnings"])
-    if not mode or not plan.get("audience"):
-        issues.append("State actual mode and audience from the work order")
+    evidence.metadata.update(path for path in (template, workorder) if path)
+    issues, warnings = constraints(order, plan)
+    warnings.extend(inventory["warnings"])
     if not plan.get("slides"):
         raise ValueError("No slide plan")
     intended = plan["count"]
     budget = plan["seconds"]
-    if plan.get("mode", mode) != mode:
-        issues.append("Mode differs from original work order: " + str(mode))
-    for key in ["audience", "target_audience"]:
-        if isinstance(order.get(key), str) and order[key].strip() != str(plan.get("audience", "")).strip():
-            issues.append("Use the exact audience from " + key + " in the work order.")
-    constraints = [
-        (
-            intended,
-            1,
-            ["total_slides", "slide_count", "required_slide_count", "exact_slide_count", "n_slides"],
-        ),
-        (budget, 1, ["duration_seconds", "total_seconds", "time_seconds", "time_budget_seconds"]),
-        (budget, 60, ["duration_minutes", "talk_minutes", "time_minutes", "time_budget_minutes"]),
-    ]
-    for value, factor, names in constraints:
-        for name in names:
-            raw = order.get(name)
-            if isinstance(raw, (int, float, str)):
-                try:
-                    expected = float(raw) * factor
-                except ValueError:
-                    warnings.append("Read and check " + name + " manually")
-                    continue
-                if abs(expected - value) > 1e-6:
-                    issues.append(name + " differs from work order. Check count, timing and unit.")
     records = build_pages(
         deck, files[template], original, plan, evidence, issues, warnings, files.get(start)
     )
@@ -210,14 +222,14 @@ def run(args, stage):
             absent = expected_numbers - Counter(info.get("extracted_numbers", []))
             info["unconfirmed_numbers"] = list(absent.elements())
             if absent:
-                warnings.append(
+                issues.append(
                     "p%d: compare visible PDF signs, precision, wrapping and labels against source: %s"
                     % (info["page"], list(absent)[:20])
                 )
     issues.extend(exported["issues"])
     warnings.extend(exported["warnings"])
     issues.extend(listed(plan.get("exceptions")))
-    notes = [dict(slide=r["slide"], text=r["notes"], seconds=r["seconds"]) for r in records]
+    notes = [dict(slide=r["slide"], text=r["actual_notes"], seconds=r["seconds"]) for r in records]
     uncertainty = listed(plan.get("uncertainty")) + [
         dict(slide=r["slide"], limits=r["uncertainty"]) for r in records if r["uncertainty"]
     ]
@@ -232,6 +244,7 @@ def run(args, stage):
         starting_deck=start,
         structure=structural,
         unbound_numbers=unbound,
+        retained_text=retention(plan, records, evidence, issues),
         render=exported,
         issues=issues,
         warnings=list(dict.fromkeys(warnings)),
@@ -303,7 +316,8 @@ def run(args, stage):
             issues.append("Reserved field " + k + " retained from real run. Remove it from plan.fields.")
         else:
             result[k] = v
-    for k in root_fields(case.get("output_contract", [])):
+    contract = case.get("output_contract", [])
+    for k in contract_fields(contract):
         if k and k not in result:
             result[k] = aliases.get(k)
             if k not in aliases:
@@ -311,6 +325,10 @@ def run(args, stage):
                     "Unfulfilled contract field: " + k + ". Populate plan.fields from actual work."
                 )
     result["status"] = "partial" if issues else "ok"
+    schema_issues = validate_contract(contract, result)
+    if schema_issues:
+        issues.extend(schema_issues)
+        result["status"] = "partial"
     for name, value in [
         ("plan", plan),
         ("coverage", coverage),
@@ -323,7 +341,9 @@ def run(args, stage):
     ]:
         write(stage / (name + ".json"), value)
     (stage / "notes.md").write_text(
-        "\n\n".join(f"## {r['slide']}. {r['title']} ({r['seconds']} s)\n\n" + r["notes"] for r in records)
+        "\n\n".join(
+            f"## {r['slide']}. {r['title']} ({r['seconds']} s)\n\n" + r["actual_notes"] for r in records
+        )
         + "\n",
         encoding="utf-8",
     )

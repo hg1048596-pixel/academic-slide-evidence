@@ -9,7 +9,11 @@ import zipfile
 import xml.etree.ElementTree as ET
 
 D = "http://schemas.openxmlformats.org/"
-P, A, R = D + "presentationml/2006/main", D + "drawingml/2006/main", D + "officeDocument/2006/relationships"
+P, A, R = (
+    D + "presentationml/2006/main",
+    D + "drawingml/2006/main",
+    D + "officeDocument/2006/relationships",
+)
 PK, CT = D + "package/2006/relationships", D + "package/2006/content-types"
 NS = dict(
     p=P,
@@ -93,6 +97,28 @@ def zipbytes(parts):
     return data.getvalue()
 
 
+def notes_body(deck, slide_part):
+    """Read the actual presenter text, excluding the slide image, dates and running furniture."""
+    part = deck.linked(slide_part, "notesSlide")
+    if not part:
+        return ""
+    notes = readxml(deck.data[part])
+    paragraphs = []
+    for shape in notes.iter(q("p:sp")):
+        ph = shape.find("./p:nvSpPr/p:nvPr/p:ph", NS)
+        if ph is not None and ph.get("type") in {"sldImg", "sldNum", "dt", "hdr", "ftr"}:
+            continue
+        for para in shape.findall("./p:txBody/a:p", NS):
+            paragraphs.append(
+                "".join(
+                    (item.text or "") if item.tag == q("a:t") else "\n" if item.tag == q("a:br") else "\t"
+                    for item in para.iter()
+                    if item.tag in (q("a:t"), q("a:br"), q("a:tab"))
+                )
+            )
+    return "\n".join(paragraphs).strip()
+
+
 class Package:
     def __init__(self, path):
         with zipfile.ZipFile(path) as z:
@@ -147,7 +173,7 @@ class Package:
                     self.types.remove(el)
             add(self.types, "ct:Override", PartName="/" + path, ContentType=mime)
 
-    def reset(self):
+    def reset(self, note_source=None):
         # Eliminate sample slide relationships and navigation state, retaining template resources.
         for l in list(self.links):
             if l.get("Type", "").endswith("/slide"):
@@ -161,44 +187,20 @@ class Package:
                 ):
                     parent.remove(el)
         i = next(
-            (i for i, n in enumerate(self.pres) if n.tag in (q("p:sldSz"), q("p:notesSz"))), len(self.pres)
+            (i for i, n in enumerate(self.pres) if n.tag in (q("p:sldSz"), q("p:notesSz"))),
+            len(self.pres),
         )
         self.lst = new("p:sldIdLst")
         self.pres.insert(i, self.lst)
         self.notes_master = self.linked(MAIN, "notesMaster")
         if not self.notes_master:
             self.notes_master = "ppt/notesMasters/notesMaster1.xml"
-            master = new("p:notesMaster")
-            tree = blank_tree(master)
-            for j, name, box in [(2, "sldImg", (36, 30, 468, 300)), (3, "body", (36, 346, 468, 335))]:
-                s = placeholder(tree, j, name)
-                transform(s.find("p:spPr", NS), box)
-            add(
-                master,
-                "p:clrMap",
-                bg1="lt1",
-                tx1="dk1",
-                bg2="lt2",
-                tx2="dk2",
-                **{
-                    k: k
-                    for k in [
-                        "accent1",
-                        "accent2",
-                        "accent3",
-                        "accent4",
-                        "accent5",
-                        "accent6",
-                        "hlink",
-                        "folHlink",
-                    ]
-                },
-            )
-            self.put(self.notes_master, xml(master), BASE + "presentationml.notesMaster+xml")
-            r = new("rel:Relationships")
-            theme = self.linked(self.layouts[0][1], "theme")
-            if theme:
-                rid(r, "theme", self.notes_master, theme)
+            original = note_source.linked(MAIN, "notesMaster") if note_source else None
+            if original:
+                self.put(self.notes_master, note_source.data[original], note_source.mime(original))
+                r = self.import_dependencies(note_source, original, 0, {}, destination=self.notes_master)
+            else:
+                r = self.new_notes_master()
             self.data[relpath(self.notes_master)] = xml(r)
             nml = new("p:notesMasterIdLst")
             self.pres.insert(1, nml)
@@ -214,7 +216,41 @@ class Package:
                 rootrels.remove(link)
         self.data["_rels/.rels"] = xml(rootrels)
 
-    def save_slide(self, number, root, links, layout, notes, raw=None):
+    def new_notes_master(self):
+        master = new("p:notesMaster")
+        tree = blank_tree(master)
+        for j, name, box in [(2, "sldImg", (36, 30, 468, 300)), (3, "body", (36, 346, 468, 335))]:
+            s = placeholder(tree, j, name)
+            transform(s.find("p:spPr", NS), box)
+        add(
+            master,
+            "p:clrMap",
+            bg1="lt1",
+            tx1="dk1",
+            bg2="lt2",
+            tx2="dk2",
+            **{
+                k: k
+                for k in [
+                    "accent1",
+                    "accent2",
+                    "accent3",
+                    "accent4",
+                    "accent5",
+                    "accent6",
+                    "hlink",
+                    "folHlink",
+                ]
+            },
+        )
+        self.put(self.notes_master, xml(master), BASE + "presentationml.notesMaster+xml")
+        r = new("rel:Relationships")
+        theme = self.linked(self.layouts[0][1], "theme")
+        if theme:
+            rid(r, "theme", self.notes_master, theme)
+        return r
+
+    def save_slide(self, number, root, links, layout, notes, raw=None, copy_notes=None):
         part = "ppt/slides/slide%d.xml" % number
         note = "ppt/notesSlides/notesSlide%d.xml" % number
         rid(links, "slideLayout", part, layout)
@@ -222,6 +258,20 @@ class Package:
         self.put(part, raw or xml(root), BASE + "presentationml.slide+xml")
         self.data[relpath(part)] = xml(links)
         add(self.lst, "p:sldId", id=255 + number, **{q("r:id"): rid(self.links, "slide", MAIN, part)})
+        if copy_notes:
+            source, old, remap = copy_notes
+            original = source.linked(old, "notesSlide")
+            # A duplicated slide's notes must point to this instance, not the first destination.
+            nr = self.import_dependencies(
+                source, original, number, {**remap, old: part}, destination=note
+            )
+            if not any(r.get("Type", "").endswith("/notesMaster") for r in nr):
+                rid(nr, "notesMaster", note, self.notes_master)
+            if not any(r.get("Type", "").endswith("/slide") and target(note, r) == part for r in nr):
+                rid(nr, "slide", note, part)
+            self.put(note, source.data[original], BASE + "presentationml.notesSlide+xml")
+            self.data[relpath(note)] = xml(nr)
+            return
         ns = new("p:notes")
         nt = blank_tree(ns)
         placeholder(nt, 2, "sldImg")
@@ -237,7 +287,7 @@ class Package:
         self.put(note, xml(ns), BASE + "presentationml.notesSlide+xml")
         self.data[relpath(note)] = xml(nr)
 
-    def import_dependencies(self, source, old, number, remap):
+    def import_dependencies(self, source, old, number, remap, destination=None):
         """Copy linked resources, including chart workbooks, under an isolated prefix."""
         cache = {}
 
@@ -252,7 +302,9 @@ class Package:
                     self.warnings.append("External link needs review on slide %d" % number)
                     continue
                 child = target(src, r)
-                if kind == "slide":
+                if kind == "notesMaster":
+                    dest = self.notes_master
+                elif kind == "slide":
                     if child not in remap:
                         raise ValueError("Link to unmapped slide " + child)
                     dest = remap[child]
@@ -268,7 +320,7 @@ class Package:
                 r.set("Target", pp.relpath(dest, pp.dirname(dst)))
             return rels
 
-        return walk(old, "ppt/slides/slide%d.xml" % number, True)
+        return walk(old, destination or "ppt/slides/slide%d.xml" % number, destination is None)
 
     def finish(self):
         self.data[MAIN] = xml(self.pres)
@@ -328,7 +380,52 @@ def transform(parent, box, tag="a:xfrm"):
 
 
 def text_of(root):
-    return "\n".join("".join((n.text or "") for n in p.iter(q("a:t"))) for p in root.iter(q("a:p"))).strip()
+    return "\n".join(
+        "".join((n.text or "") for n in p.iter(q("a:t"))) for p in root.iter(q("a:p"))
+    ).strip()
+
+
+def replace_spans(shape, spec, sid):
+    # Only consecutive ordinary text runs in one paragraph. Never cross fields,
+    # manual line breaks or cells, or replace part of a link by accident.
+    find, text = spec["find"], spec["text"]
+    if not find or any(c in find + text for c in "\n\r"):
+        raise ValueError(f"Shape {sid}: use single-line, nonempty find")
+    groups = []
+    for para in shape.iter(q("a:p")):
+        segment = []
+        for element in para:
+            t = element.find("a:t", NS) if element.tag == q("a:r") else None
+            if t is not None:
+                segment.append(t)
+            elif segment:
+                groups.append(segment)
+                segment = []
+        if segment:
+            groups.append(segment)
+    matches = []
+    for group in groups:
+        joined = "".join(t.text or "" for t in group)
+        pos = joined.find(find)
+        while pos != -1:
+            matches.append((group, pos))
+            pos = joined.find(find, pos + 1)
+    if len(matches) != 1:
+        raise ValueError(f"Expected a unique match in shape {sid}, found {len(matches)}")
+    group, pos = matches[0]
+    right = pos + len(find)
+    offset = 0
+    slices = []
+    for t in group:
+        stop = offset + len(t.text or "")
+        if stop > pos and offset < right and stop > offset:
+            slices.append((t, max(0, pos - offset), min(stop, right) - offset))
+        offset = stop
+    if len(slices) > 1 and not spec.get("across_runs"):
+        raise ValueError(f"Shape {sid}: spans several runs. Check styling before enabling across_runs")
+    for i, (node, a, b) in enumerate(slices):
+        node.text = node.text[:a] + (text if i == 0 else "") + node.text[b:]
+    return len(slices)
 
 
 def patch_slide(source, num, replacements):
@@ -336,18 +433,34 @@ def patch_slide(source, num, replacements):
     root = readxml(source.data[part])
     changes = []
     for sid, change in replacements.items():
+        cell = change.get("cell") if isinstance(change, dict) else None
         shape = next(
-            (s for s in root.iter(q("p:sp")) if s.find("p:nvSpPr/p:cNvPr", NS).get("id") == str(sid)), None
+            (
+                s
+                for s in root.iter(q("p:graphicFrame" if cell else "p:sp"))
+                if s.find(f"./*/p:cNvPr[@id='{int(sid)}']", NS) is not None
+            ),
+            None,
         )
         if shape is None:
             raise ValueError("shape id absent: " + str(sid))
+        if cell:
+            match = re.fullmatch(r"([A-Z]+)([1-9][0-9]*)", cell)
+            if not match:
+                raise ValueError("Use a table cell address like B2")
+            col = 0
+            for letter in match[1]:
+                col = col * 26 + ord(letter) - 64
+            rows = shape.findall(".//a:tbl/a:tr", NS)
+            try:
+                shape = rows[int(match[2]) - 1].findall("a:tc", NS)[col - 1]
+            except IndexError:
+                raise ValueError(f"Native table cell absent: {sid}/{cell}") from None
+            if any(shape.get(k) in ("1", "true") for k in ("vMerge", "hMerge")):
+                raise ValueError("Select the anchor cell of this merge")
         old = text_of(shape)
         if isinstance(change, dict):
-            find = change["find"]
-            runs = [t for t in shape.iter(q("a:t")) if find in (t.text or "")]
-            if len(runs) != 1 or runs[0].text.count(find) != 1:
-                raise ValueError("Expected a unique match in one run for shape " + str(sid))
-            runs[0].text = runs[0].text.replace(find, change["text"])
+            count = replace_spans(shape, change, sid)
         else:
             runs = list(shape.iter(q("a:t")))
             if not runs or "\n" in change or len(list(shape.iter(q("a:p")))) != 1:
@@ -355,5 +468,6 @@ def patch_slide(source, num, replacements):
             runs[0].text = change
             for t in runs[1:]:
                 t.text = ""
-        changes.append(dict(id=sid, before=old, after=text_of(shape)))
+            count = len(runs)
+        changes.append(dict(id=sid, cell=cell, runs=count, before=old, after=text_of(shape)))
     return root, changes

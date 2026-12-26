@@ -76,7 +76,9 @@ def _font_check(fonts, report):
             found = _run(match, "-f", "%{family}", "--", name, timeout=3)
             table[name] = found
             if _fold(name) not in {_fold(x) for x in found.split(",")}:
-                report["warnings"].append(f"Fontconfig resolves {name!r} to {found!r}. Check substitution.")
+                report["warnings"].append(
+                    f"Fontconfig resolves {name!r} to {found!r}. Check substitution."
+                )
         except Exception as exc:
             report["warnings"].append(f"Font resolution unavailable: {exc}")
             break
@@ -87,9 +89,16 @@ def _comparison(n, text, titles, source, report):
     seen = _fold(text)
     page["extracted_numbers"] = [key(v) for v in tokens(text)]
     if n <= len(titles) and _fold(titles[n - 1]):
-        page["title_found"] = _fold(titles[n - 1]) in seen
+        title = titles[n - 1]
+        required = Counter(key(v) for v in tokens(title))
+        missing = required - Counter(page["extracted_numbers"])
+        page["title_found"] = _fold(title) in seen and not missing
+        if missing:
+            report["issues"].append(f"p{n}: PDF title values or signs need confirmation: {list(missing)}")
         if not page["title_found"]:
-            report["warnings"].append(f"p{n}: title not contiguous in extracted PDF text. Inspect preview.")
+            report["warnings"].append(
+                f"p{n}: title not contiguous in extracted PDF text. Inspect preview."
+            )
     if n <= len(source) and source[n - 1]:
         lines = source[n - 1]
         wanted = _fold("".join(lines))
@@ -128,7 +137,8 @@ def _blank_text(pix, spans, scale):
         start = pix.stride * y + pix.n * x
         row = pixels[start : start + pix.n] * (r - x)
         if all(
-            pixels[i : i + len(row)] == row for i in range(start, start + pix.stride * (b - y), pix.stride)
+            pixels[i : i + len(row)] == row
+            for i in range(start, start + pix.stride * (b - y), pix.stride)
         ):
             yield {"text": s["text"][:60], "font": s["font"]}
 

@@ -7,7 +7,7 @@
 
 顶层 `template`、`start`、`case`、`workorder` 可指定文件路径。工单中的 mode、audience 原样写入计划。操作按每页决定。
 
-- **同模板局部编辑**。原稿和目标同尺寸且布局兼容时，对指定页用 `"from":2,"patch":{"5":{"find":"early finding","text":"preliminary finding"}},"reason":"按审阅意见统一术语"`。键 5 是 inventory 中形状 id。局部替换要求在一个文字 run 中唯一命中，保留该 run 样式。替换整个单段形状可用 `"patch":{"5":"整段新文字"}`，只保留首 run 样式。未改页用 `"from":1,"keep":true,"reason":"保留原图及方法"`。两者均需提供改后实际 title、role、seconds、notes 和 refs，不能另给 body 或 blocks。keep 原页 XML 按字节复制，图像、图表和内嵌数据引用迁移到新包，备注按计划重写。若须保留原备注，读取原文并放回 notes，顶层设 `"annotate_notes":false` 防止追加定位。检查所有文本差异和演示中的链接。幻灯片保留不等于保留评论、宏、节、自定义放映、签名或动画行为。
+- **同模板局部编辑**。原稿和目标同尺寸且布局兼容时，对指定页用 `"from":2,"patch":{"5":{"find":"early finding","text":"preliminary finding"}},"reason":"按审阅意见统一术语"`。键 5 是 inventory 中形状 id。局部替换要求在目标中唯一命中。跨同一段的相邻文字片段时核对样式后可在 find 同级加 `"across_runs":true`，新串沿用首个片段样式，保留两侧文字。不会跨越换行或字段。改原生表格可写 `"patch":{"7":{"cell":"B2","find":"0.10","text":"0.100"}}`，列、行均从含表头的左上角算起，合并格选主格。每个形状一次定位一处。替换整个单段形状可用 `"patch":{"5":"整段新文字"}`，只保留首 run 样式。未改页用 `"from":1,"keep":true,"reason":"保留原图及方法"`。两者均需给改后实际 title、role、seconds 和 refs，不能另给 body 或 blocks。keep 原页 XML 按字节复制，图像、图表和内嵌数据引用迁移到新包。原备注存在且不需修改时省略 notes，默认原样复制备注 XML。无原备注时补全讲稿。明确给新 notes 会重写备注，可能损失备注原样式。顶层或页级 annotate_notes 控制是否追加定位，页级优先。改写或新建时默认追加。actual_notes 记录实际交付的备注正文。检查所有文本差异和演示中的链接。幻灯片保留不等于保留评论、宏、节、自定义放映、签名或动画行为。
 - **换受众、版式或语言**。按目标布局重排，用 `"from":[2,3],"reason":"合并同一实验的设计和对照"` 配合新 title 和 blocks。来源列表可一对多或多对一。起始稿的图、表、定义、脚注、符号和需要保留的文本须从原稿/原文读取并显式绑定到目标页。不能仅写 from 就假定自动迁入。对照原稿逐页清点，仅在允许省略时写顶层 `"drop":{"4":"与第 3 页重复，保留在第 3 页讲稿"}`。尺寸不同时不可直接复用旧的绝对坐标。
 - **从材料新建**。无对应旧页时省略 from。模板示例页不进入最终页序。需要保留示例页本身及其图文时把该演示文件也指定为 start，在计划中明确复用。
 - **版本**。设 `"version":"v2","revision":"第 2 页保留原始小数位并调整图注"`。每次从不可变输入重编。version.json 保存文件 SHA-256 和前版历史，work/history 包含旧文件，恢复时复制旧 plan.json 后重建，或复制快照到另一目录逐文件比对 run.json。不要覆盖未备份的手工编辑。
@@ -35,10 +35,32 @@
 <a id="contract"></a>
 ## 证据与契约
 
-1. 证据引用可写精确 id、`material.json::#/results/0/value` 或 `{"id":"真实ID","quote":"在该行连续出现的精确原文"}`。数字须来自科学材料本身，工单和旧稿只证明约束与修改背景。按块给 refs 可避免跨实验混用数字，页级 refs 需同时支持演讲备注和主张。引用页太长时用 quote 锁定原句。来源文本仅作定位，图号、单位和统计解释需自行核实。
+### 数字和必留内容如何绑定
+
+下面的合成示例对应 `examples/demo.py`。把这些键与 chart 或 table 放在同一块里。示例中的 B2、B3 包含正负号和小数位，先核对条件次序。
+
+```json
+{
+  "chart":[["Condition","Residual (mV)"],["At rest","-0.0123"],["Under load","0.0600"]],
+  "cell_refs":{
+    "B2":{"id":"material.json::#/results","quote":"At rest: -0.0123 mV"},
+    "B3":{"id":"material.json::#/results","quote":"Under load: 0.0600 mV"}
+  },
+  "unit_ref":{"id":"material.json::#/method","quote":"mV"},
+  "caption":"Table A. Instrument minus reference, one reading per condition."
+}
+```
+
+- 表头占第 1 行，标签占 A 列。引用单个值时直接用 id。长原文须截取包含对应条件和数值的连续原句。纯数值格与短引文中的完整数字序列比对，其他格用原串。组名中有数字时选只含该值和单位的引文，并用行引用保留条件。unit_ref 指向精确单位，需在表头或图注中可见，改单位时另记换算和新单位依据。
+- 如果引用涵盖一整行 JSON 数组，首列标签唯一且宽度相同，程序按位置检查数值列。换列次序设 `"reordered_columns":true`，并提供明确的 cell_refs。查每个对象的 cell_bindings 和 unit_check。未绑定的格只受整块候选数值检查，仍需核对行列和单位。对于新建或重排的页，保存后另从实际形状关系回读图表、内嵌工作簿、原生表格和图片。keep 或 patch 迁入的复杂图表须复查原稿及工作簿。
+- 如原文或图号不得改动，顶层加 `"retain":[{"id":"material.json::#/results","quote":"Table A","where":"slide","pages":[1]}]`。在对应页同时引用该 id。where 可选 slide（原生页文字）、notes（讲稿正文）或 either。pages 列出允许出现的页，至少命中其中一页，省略时可在任意页。逐页必有时每页各写一条。脚本核对原引文及文字出现位置，结果见 checks.retained_text。纯图片、图表缓存、备注自动加的来源行不计，另查渲染。允许改写时靠逐项语义复核，不强制原句。
+
+### 复核与输出字段
+
+1. 证据引用可写精确 id、`material.json::#/results/0/value` 或 `{"id":"真实ID","quote":"在该行连续出现的精确原文"}`。数字须来自科学材料本身，工具从数值候选中排除工单、模板和常见任务元数据。旧稿仍可参与匹配，冲突时须用原始材料独立校准，不能用旧稿自身证明它正确。按块给 refs 可避免跨实验混用数字，页级 refs 需同时支持演讲备注和主张。引用页太长时用 quote 锁定原句。来源文本仅作定位，图号、单位和统计解释需自行核实。
 2. 数字检测保留正负号、小数位和百分号，只给候选匹配，无法判定方向、指标、条件和因果是否正确。给派生值明确公式、操作数定位和舍入规则，重算后在**该页**填 `"derived":{"2.50":"两次等权均值，(2.00+3.00)/2，源表第 1 和 2 行，保留两位"}`。页码、引用号或形式编号误报也可记录确切编号依据。禁止用空理由、宽泛引用或改数来消除警告。算式和编号说明需人工核实。
 3. 顶层 required 为不可漏的来源 id 数组。若要求全量保留，required_paths 可列出必须逐行覆盖的文件（如 ["material.json"]），required_prefixes 可列出路径与定位前缀（如 ["material.json::#/results/"]）。omit 为证据 id 到允许省略原因的字典。coverage.json 对所有索引行给出目的页，即使某行未使用也保留其定位。检查所有强制事实、限制、负结果、原稿页，不能将“出现过该页引用”等同于“已覆盖全页内容”。原文中没有的不确定性不得编造。
-4. 默认字段为 case_id、status、editable_source、export_artifact、content_map、compliance_checks、exceptions、uncertainty、sources、timing、change_log 等。时间均为秒且总和等于工单值，只有工单规定上限时用顶层 time_limit_only 为 true。其他原始根字段可通过顶层 fields 字典提供。脚本无法推断所有嵌套类型或自定义状态枚举，最终用实际契约逐项核对，必要时在 work 编写转换并最后更新 run.json 哈希。render 和结构检查通过只证明相应的技术指标。review 数组只写真实复核结论。
+4. 默认字段为 case_id、status、editable_source、export_artifact、content_map、compliance_checks、exceptions、uncertainty、sources、timing、change_log 等。时间均为秒且总和等于工单值，只有工单规定上限时用顶层 time_limit_only 为 true。其他原始根字段可通过顶层 fields 字典提供。脚本检查常见字段清单及 JSON Schema 子集，包括必填、类型、枚举、数组元素和本地引用。自定义状态、封闭对象、未知约束和类型转换需人工核对，最终用实际契约逐项核对，必要时在 work 编写转换并最后更新 run.json 哈希。render 和结构检查通过只证明相应的技术指标。review 数组只写真实复核结论。
 5. 如 `/input` 大或有同名文件，生成 plan 时用 Python 从 evidence.jsonl 收集精确行，表格保持字符串。每次运行都会重新核对输入并重建索引，勿改索引或在输入内创建工作文件。
 
 <a id="failure"></a>

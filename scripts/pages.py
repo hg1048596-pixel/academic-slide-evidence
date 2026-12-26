@@ -3,8 +3,9 @@
 from __future__ import annotations
 from copy import deepcopy
 from evidence import listed
-from package import NS, add, blank_tree, new, patch_slide, readxml, text_of, digest
+from package import NS, add, blank_tree, new, notes_body, patch_slide, readxml, text_of, digest
 from visuals import shape
+from bindings import audit_matrix, include_cell_refs
 
 
 def resolve_layout(options, requested, slots):
@@ -13,7 +14,12 @@ def resolve_layout(options, requested, slots):
             l
             for l in options
             if str(requested)
-            in (l["name"], l["part"], l["part"].split("/")[-1], l["part"].split("Layout")[-1].split(".")[0])
+            in (
+                l["name"],
+                l["part"],
+                l["part"].split("/")[-1],
+                l["part"].split("Layout")[-1].split(".")[0],
+            )
         ]
         if len(choices) != 1:
             raise ValueError("Select one layout by exact part. Unknown/ambiguous " + str(requested))
@@ -106,6 +112,9 @@ def fresh(deck, n, page, layout, style, ev, meta, warnings, issues):
         refs = listed(block.get("refs", page.get("refs")))
         if "image" in block:
             refs = refs + [block["image"]]
+        if "rows" in obj:
+            refs = include_cell_refs(block, refs)
+            audit_matrix(block, obj, refs, ev, n, issues, warnings)
         obj["sources"] = ev.cite(refs, n)
         if "chart" in block:
             obj["text"] = "\n".join("\t".join(row) for row in obj["rows"])
@@ -187,8 +196,8 @@ def fresh(deck, n, page, layout, style, ev, meta, warnings, issues):
 
 
 def build_pages(deck, template, source, plan, ev, issues, warnings, source_meta=None):
-    deck.reset()
     slides = plan["slides"]
+    deck.reset(note_source=source if any(p.get("keep") or "patch" in p for p in slides) else None)
     remap = {}
     for n, p in enumerate(slides, 1):
         for j in listed(p.get("from")):
@@ -199,6 +208,7 @@ def build_pages(deck, template, source, plan, ev, issues, warnings, source_meta=
     result = []
     for n, p in enumerate(slides, 1):
         origins = listed(p.get("from"))
+        original_notes = [notes_body(source, source.slides[j - 1]) for j in origins]
         style = {**plan.get("style", {}), **p.get("style", {})}
         refs = listed(p.get("refs"))
         action = "patch" if "patch" in p else "keep" if p.get("keep") else "reflow" if origins else "new"
@@ -225,7 +235,9 @@ def build_pages(deck, template, source, plan, ev, issues, warnings, source_meta=
                     f"p{n}: edit title not present in native slide. Use patch for actual changes."
                 )
             objects = []
-            for s in root.findall("./p:cSld/p:spTree/*", NS):
+            for s in root.find("./p:cSld/p:spTree", NS).iter():
+                if s.tag.split("}")[-1] not in ("sp", "pic", "graphicFrame", "cxnSp", "contentPart"):
+                    continue
                 node = s.find("./*/p:cNvPr", NS)
                 if node is None:
                     continue
@@ -269,7 +281,10 @@ def build_pages(deck, template, source, plan, ev, issues, warnings, source_meta=
                     sources.append(c)
         if not sources:
             issues.append(f"p{n}: missing evidence")
-        if not p.get("notes", "").strip() or not p.get("role") or not p.get("title"):
+        editing = action in ("keep", "patch")
+        previous = original_notes[0] if editing else ""
+        script = p.get("notes", previous).replace("\r\n", "\n").replace("\r", "\n").strip()
+        if not script or not p.get("role") or not p.get("title"):
             issues.append(f"p{n}: missing title, role or speaking notes")
         if origins and not p.get("reason"):
             issues.append(f"p{n}: missing change rationale")
@@ -283,14 +298,23 @@ def build_pages(deck, template, source, plan, ev, issues, warnings, source_meta=
             markers = [m if len(m) <= 68 else m[:65] + "..." for m in markers[:2]] + [
                 "content_map.json / p" + str(n)
             ]
-        notes = p.get("notes", "").strip()
-        if plan.get("annotate_notes", True):
+        unchanged = editing and previous == script
+        annotate = p.get("annotate_notes", plan.get("annotate_notes", not unchanged))
+        preserve = bool(unchanged and not annotate and source.linked(old, "notesSlide"))
+        notes = script
+        if annotate and script:
             notes += "\n\n" + str(seconds) + " s  |  " + " · ".join(markers)
             if p.get("uncertainty"):
                 notes += "\n" + " ".join(listed(p["uncertainty"]))
-        deck.save_slide(n, root, links, layout["part"], notes, raw)
+        deck.save_slide(
+            n, root, links, layout["part"], notes, raw, (source, old, remap) if preserve else None
+        )
+        part = f"ppt/slides/slide{n}.xml"
+        actual_notes = notes_body(deck, part)
+        if actual_notes != notes.strip():
+            issues.append(f"p{n}: notes differ from the expected speaker text")
         combined = ev.check(
-            p.get("notes", "") + "\n" + p.get("claim", "") + "\n" + " ".join(listed(p.get("uncertainty"))),
+            script + "\n" + p.get("claim", "") + "\n" + " ".join(listed(p.get("uncertainty"))),
             refs,
             p.get("derived"),
         )
@@ -305,7 +329,11 @@ def build_pages(deck, template, source, plan, ev, issues, warnings, source_meta=
                 title=p.get("title", ""),
                 claim=p.get("claim", p.get("title")),
                 seconds=seconds,
-                notes=p.get("notes", ""),
+                notes=script,
+                original_notes=original_notes,
+                actual_notes=actual_notes,
+                notes_preserved=preserve,
+                notes_sha256=digest(deck.data[deck.linked(part, "notesSlide")]),
                 layout=layout["part"],
                 layout_name=layout["name"],
                 master=layout["master"],
@@ -318,7 +346,7 @@ def build_pages(deck, template, source, plan, ev, issues, warnings, source_meta=
                 reason=p.get("reason"),
                 edits=changes,
                 rendered_text=text_of(root),
-                part_sha256=digest(deck.data[f"ppt/slides/slide{n}.xml"]),
+                part_sha256=digest(deck.data[part]),
             )
         )
     warnings.extend(deck.warnings)
